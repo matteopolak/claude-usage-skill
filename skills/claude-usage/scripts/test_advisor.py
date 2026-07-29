@@ -111,6 +111,16 @@ class TestPlanResolution(unittest.TestCase):
         self.assertEqual(resolve_plan(SETTINGS, "max", None)[0], "max_5x")
         self.assertEqual(resolve_plan(SETTINGS, "20x", None)[0], "max_20x")
 
+    def test_profile_rate_limit_tiers_resolve(self):
+        """The strings /api/oauth/profile actually returns must map cleanly."""
+        for tier, expected in (
+            ("default_claude_max_5x", "max_5x"),
+            ("default_claude_max_20x", "max_20x"),
+            ("claude_max", "max_5x"),
+            ("default_claude_ai", "pro"),
+        ):
+            self.assertEqual(resolve_plan(SETTINGS, None, tier)[0], expected, tier)
+
     def test_credential_hint_used_when_no_flag(self):
         self.assertEqual(resolve_plan(SETTINGS, None, "pro")[0], "pro")
 

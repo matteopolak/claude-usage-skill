@@ -209,6 +209,7 @@ class Advice:
     projected_at_reset: float | None
     resets_in_seconds: int | None
     imminent_reset: bool
+    exhausts_in_seconds: int | None = None
 
     @property
     def ok(self) -> bool:
@@ -236,6 +237,13 @@ class Advice:
             "resets_in_seconds": self.resets_in_seconds,
             "resets_in": format_duration(self.resets_in_seconds),
             "imminent_reset": self.imminent_reset,
+            "exhausts_in_seconds": self.exhausts_in_seconds,
+            "exhausts_in": format_duration(self.exhausts_in_seconds),
+            "exhausts_before_reset": (
+                self.exhausts_in_seconds is not None
+                and self.resets_in_seconds is not None
+                and self.exhausts_in_seconds < self.resets_in_seconds
+            ),
         }
 
 
@@ -272,9 +280,13 @@ def advise(
     age_hours = snapshot.cache.age_seconds / 3600.0
     drift = burn * age_hours if burn is not None else 0.0
 
-    projected = None
+    # Unclamped, so the overrun below can measure how badly the pace overshoots.
+    projected_raw = None
     if burn is not None and resets_in is not None:
-        projected = utilization + burn * (resets_in / 3600.0)
+        projected_raw = utilization + burn * (resets_in / 3600.0)
+    # Reported clamped: utilization cannot exceed 100, and "projects to 441%"
+    # is noise. The useful signal in that case is time-to-exhaustion below.
+    projected = None if projected_raw is None else min(100.0, projected_raw)
 
     imminent = resets_in is not None and resets_in <= grace
 
@@ -283,9 +295,9 @@ def advise(
     # cuts both ways instead of only compensating for a stale cache. Skipped
     # when the reset is imminent — there is nothing left to overrun.
     overrun_penalty = 0.0
-    if projected is not None and projected > 100.0 and not imminent:
+    if projected_raw is not None and projected_raw > 100.0 and not imminent:
         ceiling_penalty = float(globals_.get("max_overrun_penalty_pct", 15.0))
-        overrun_penalty = min(projected - 100.0, ceiling_penalty)
+        overrun_penalty = min(projected_raw - 100.0, ceiling_penalty)
 
     effective = min(
         100.0,
@@ -303,12 +315,28 @@ def advise(
         max_agents = cap
     max_agents = max(0, min(max_agents, cap))
 
+    # How long the remaining headroom lasts at the current pace. When that is
+    # sooner than the reset, it is the number that actually matters.
+    exhausts_in: float | None = None
+    if burn is not None and burn > 0 and remaining > 0:
+        exhausts_in = (remaining / burn) * 3600.0
+
+    exhausts_first = (
+        exhausts_in is not None and resets_in is not None and exhausts_in < resets_in
+    )
+
     context = (
         f"{remaining:.0f}% headroom on {window}"
         + (f", burning {burn:.1f}%/h" if burn is not None else ", burn rate unknown")
         + (f" with {format_duration(resets_in)} left" if resets_in is not None else "")
-        + (f", projects to {projected:.0f}% at reset" if projected is not None else "")
     )
+    if exhausts_first:
+        context += (
+            f", exhausted in ~{format_duration(exhausts_in)} at this pace "
+            f"— well before the reset"
+        )
+    elif projected is not None:
+        context += f", projects to {projected:.0f}% at reset"
     if in_flight:
         context += f"; {in_flight} agent(s) in flight charged against headroom"
     if window in snapshot.unreliable_windows:
@@ -344,6 +372,7 @@ def advise(
             projected_at_reset=projected,
             resets_in_seconds=resets_in,
             imminent_reset=imminent,
+            exhausts_in_seconds=None if exhausts_in is None else int(exhausts_in),
         )
 
     if workload.kind is WorkloadClass.FANOUT:
@@ -398,6 +427,7 @@ def advise(
         projected_at_reset=projected,
         resets_in_seconds=resets_in,
         imminent_reset=imminent,
+        exhausts_in_seconds=None if exhausts_in is None else int(exhausts_in),
     )
 
 

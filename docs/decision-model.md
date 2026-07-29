@@ -134,12 +134,15 @@ Pro is roughly ten points tighter at each step, with a much larger
 
 ### Gotchas
 
-- **Plan detection can be wrong.** It reads `subscriptionType` from the stored
-  credential, which may be stale after a plan change or a re-login — a machine
-  that upgraded Pro → Max can still report `pro` and make the tool needlessly
-  conservative. Pass `--plan max_5x`, or pin it in the override file. Tokens
-  supplied via `CLAUDE_CODE_OAUTH_TOKEN` carry no plan information at all, so
-  they fall through to `default_plan`.
+- **Never trust the credential blob for the plan.** Its `subscriptionType` and
+  `rateLimitTier` are written at login and are *never corrected afterwards*: an
+  account upgraded Pro → Max keeps reporting `pro` and `default_claude_ai`
+  indefinitely, even on a freshly refreshed token. `claude auth status` repeats
+  the same wrong value. Detection therefore uses `/api/oauth/profile`
+  (`organization.rate_limit_tier`, e.g. `default_claude_max_5x`), cached for 24
+  hours, and only falls back to the blob if that request fails. If the plan
+  still looks wrong, pass `--plan max_5x` or pin `default_plan` in the override
+  file.
 - **Costs are heuristics, not measurements.** `agent_cost_pct` is a guess about
   how much a subagent burns. If the advice feels consistently wrong, tune that
   number first — it drives both fan-out sizing and the in-flight charge.

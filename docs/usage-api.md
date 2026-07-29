@@ -121,6 +121,50 @@ claude setup-token
 export CLAUDE_CODE_OAUTH_TOKEN=<printed token>
 ```
 
+## The profile endpoint (plan detection)
+
+```
+GET https://api.anthropic.com/api/oauth/profile
+```
+
+Same headers as the usage endpoint. This is the **only** trustworthy source for
+which plan an account is on:
+
+```json
+{
+  "account":      { "has_claude_max": true, "has_claude_pro": false, "...": "..." },
+  "organization": {
+    "organization_type": "claude_max",
+    "rate_limit_tier": "default_claude_max_5x",
+    "has_extra_usage_enabled": false,
+    "subscription_status": "active"
+  }
+}
+```
+
+> **The credential blob lies about the plan.** Its `subscriptionType` and
+> `rateLimitTier` are written when you log in and are never corrected. An
+> account upgraded from Pro to Max reports `subscriptionType: "pro"` and
+> `rateLimitTier: "default_claude_ai"` forever — on a *freshly refreshed*
+> token, and `claude auth status` reports the same wrong value. This is not
+> staleness that a re-login fixes.
+>
+> `detect_plan_hint()` therefore prefers `organization.rate_limit_tier`, cached
+> for 24 hours (`PROFILE_TTL_SECONDS`), and falls back to the blob only if the
+> request fails. Plan detection is entirely non-fatal — it never breaks a usage
+> read.
+
+Known tier values, mapped via `aliases` in `thresholds.json`:
+
+| `rate_limit_tier` | Plan |
+|---|---|
+| `default_claude_ai` | Pro |
+| `default_claude_max_5x` | Max 5x |
+| `default_claude_max_20x` | Max 20x |
+
+`/api/oauth/account` also exists and returns organisation memberships;
+`/api/oauth/me`, `/organizations`, and `/subscription` return 404.
+
 ### Why there is no automatic refresh
 
 The stored blob contains a `refreshToken`, and it would be technically possible

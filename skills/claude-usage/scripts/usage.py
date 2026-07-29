@@ -17,7 +17,7 @@ import argparse
 import json
 import sys
 
-from advisor import WorkloadClass, advise, load_settings, parse_workload
+from advisor import WorkloadClass, advise, load_settings, parse_workload, resolve_plan
 from usage_client import (
     CACHE_TTL_SECONDS,
     ExitCode,
@@ -105,10 +105,12 @@ def _summary_line(snapshot: Snapshot) -> str:
     )
 
 
-def _render_human(snapshot: Snapshot, window: str) -> str:
+def _render_human(snapshot: Snapshot, window: str, plan_label: str | None = None) -> str:
     lines = [_summary_line(snapshot)]
-    if snapshot.subscription_type:
-        lines[0] += f" · plan {snapshot.subscription_type}"
+    # Show the friendly label ("Max 5x"), not the raw tier string
+    # ("default_claude_max_5x") the profile endpoint returns.
+    if plan_label:
+        lines[0] += f" · plan {plan_label}"
     lines.append("")
 
     names = _ALL_WINDOWS if window in ("all", "extra_usage") else [window]
@@ -222,7 +224,13 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(payload, indent=2))
         return ExitCode.OK
 
-    print(_render_human(snapshot, args.window))
+    try:
+        _, plan_config = resolve_plan(settings, args.plan, snapshot.subscription_type)
+        plan_label = plan_config.get("label")
+    except UsageError:
+        plan_label = snapshot.subscription_type
+
+    print(_render_human(snapshot, args.window, plan_label))
     return ExitCode.OK
 
 

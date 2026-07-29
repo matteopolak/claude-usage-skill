@@ -170,6 +170,12 @@ rather than failing — so a bad token degrades gracefully instead of blocking.
 
 Thresholds are per-plan and live in `scripts/thresholds.json`. To change them,
 copy the keys you care about into `~/.claude/usage-thresholds.json`; that file
-is merged over the defaults. Plan is detected from the stored credential and can
-be overridden with `--plan max_5x` (or `pro`, `max_20x`). See
-`docs/decision-model.md` for how headroom, burn rate, and in-flight work combine.
+is merged over the defaults.
+
+The plan is detected from `/api/oauth/profile` (cached for a day), **not** from
+the stored credential — that credential's `subscriptionType` is written at login
+and never corrected, so an upgraded account reports the old plan forever. If the
+reported plan still looks wrong, pass `--plan max_5x` (or `pro`, `max_20x`).
+
+See `docs/decision-model.md` for how headroom, burn rate, and in-flight work
+combine.

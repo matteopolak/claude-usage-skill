@@ -99,10 +99,14 @@ and the script reference.
 
 ## Caveats
 
-This depends on an undocumented endpoint that can change or disappear without
+This depends on undocumented endpoints that can change or disappear without
 notice. `agent_cost_pct` is a heuristic, not a measurement; tune it if the
-advice feels off. Plan detection reads the stored credential, which can be
-stale after a plan change — override with `--plan` if needed.
+advice feels off.
+
+Plan detection deliberately ignores the stored credential's `subscriptionType`,
+which is written at login and never corrected — an account upgraded from Pro to
+Max reports `pro` forever, as does `claude auth status`. It reads
+`/api/oauth/profile` instead. Override with `--plan` if it still looks wrong.
 
 ## License
 

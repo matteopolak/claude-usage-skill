@@ -34,8 +34,18 @@ from pathlib import Path
 from typing import Any
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+
+#: Authoritative source for which plan the account is on. The credential blob's
+#: `subscriptionType` / `rateLimitTier` are written at login and are NOT updated
+#: when the subscription changes — an account upgraded from Pro to Max keeps
+#: reporting `pro` indefinitely. Only this endpoint tells the truth.
+PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
+
 OAUTH_BETA = "oauth-2025-04-20"
 KEYCHAIN_SERVICE = "Claude Code-credentials"
+
+#: Plans change rarely, so this is cached hard — one request per day at most.
+PROFILE_TTL_SECONDS = 86_400
 
 #: Used only when `claude --version` cannot be run. The header must be present
 #: and must look like a real Claude Code version.
@@ -800,7 +810,7 @@ def fetch_usage(
             )
         assert cached is not None
         return build_snapshot(
-            cached.raw, cached.fetched_at, Source.CACHE, _subscription_hint(), tuple(warnings)
+            cached.raw, cached.fetched_at, Source.CACHE, detect_plan_hint(), tuple(warnings)
         )
 
     cooldown = backoff_remaining()
@@ -811,7 +821,7 @@ def fetch_usage(
                 f"{format_duration(cooldown)}."
             )
             return build_snapshot(
-                cached.raw, cached.fetched_at, Source.STALE_CACHE, _subscription_hint(), tuple(warnings)
+                cached.raw, cached.fetched_at, Source.STALE_CACHE, detect_plan_hint(), tuple(warnings)
             )
         raise RateLimitedError(
             f"Rate-limit cooldown active for another {format_duration(cooldown)} "
@@ -822,7 +832,7 @@ def fetch_usage(
         if not lock.acquired and cached is not None:
             warnings.append("another process is refreshing; served cached data.")
             return build_snapshot(
-                cached.raw, cached.fetched_at, Source.STALE_CACHE, _subscription_hint(), tuple(warnings)
+                cached.raw, cached.fetched_at, Source.STALE_CACHE, detect_plan_hint(), tuple(warnings)
             )
 
         try:
@@ -833,7 +843,7 @@ def fetch_usage(
             if cached is not None:
                 warnings.append("rate limited on refresh; served cached data.")
                 return build_snapshot(
-                    cached.raw, cached.fetched_at, Source.STALE_CACHE, _subscription_hint(), tuple(warnings)
+                    cached.raw, cached.fetched_at, Source.STALE_CACHE, detect_plan_hint(), tuple(warnings)
                 )
             raise
         except (AuthError, UsageError) as exc:
@@ -841,7 +851,7 @@ def fetch_usage(
                 hint = " Run `claude setup-token` to fix." if isinstance(exc, AuthError) else ""
                 warnings.append(f"refresh failed: {exc.summary}{hint} Served cached data.")
                 return build_snapshot(
-                    cached.raw, cached.fetched_at, Source.STALE_CACHE, _subscription_hint(), tuple(warnings)
+                    cached.raw, cached.fetched_at, Source.STALE_CACHE, detect_plan_hint(), tuple(warnings)
                 )
             raise
 
@@ -849,25 +859,72 @@ def fetch_usage(
         _clear_backoff()
         _write_cache(raw, fetched_at)
         record_history(raw, fetched_at, settings)
-        _remember_subscription(credentials.subscription_type)
         return build_snapshot(
-            raw, fetched_at, Source.NETWORK, credentials.subscription_type, tuple(warnings)
+            raw, fetched_at, Source.NETWORK, detect_plan_hint(), tuple(warnings)
         )
 
 
-def _subscription_hint() -> str | None:
-    """Plan type as last observed, without forcing a credential read."""
-    data = _read_json(_state_file("plan"))
-    if isinstance(data, dict):
-        value = data.get("subscription_type")
-        if isinstance(value, str):
-            return value
+def http_get_profile(token: str) -> dict[str, Any]:
+    request = urllib.request.Request(PROFILE_URL, headers=build_headers(token), method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=_HTTP_TIMEOUT) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        raise UsageError(f"Could not read the account profile: {exc}") from exc
+    _raise_for_error_payload(payload)
+    if not isinstance(payload, dict):
+        raise UsageError("Profile endpoint returned an unexpected payload shape.")
+    return payload
+
+
+def plan_tier_from_profile(profile: dict[str, Any]) -> str | None:
+    """Pull the rate-limit tier (e.g. `default_claude_max_5x`) out of a profile."""
+    organization = profile.get("organization")
+    if isinstance(organization, dict):
+        for key in ("rate_limit_tier", "organization_type"):
+            value = organization.get(key)
+            if isinstance(value, str) and value:
+                return value
+    account = profile.get("account")
+    if isinstance(account, dict):
+        if account.get("has_claude_max"):
+            return "claude_max"
+        if account.get("has_claude_pro"):
+            return "claude_pro"
+    return None
+
+
+def detect_plan_hint(force: bool = False) -> str | None:
+    """Best available answer to "which plan is this account on?".
+
+    Prefers the profile endpoint over the credential blob, because the blob is
+    written at login and never corrected afterwards. Cached for a day, and
+    entirely non-fatal: plan detection failing must never break a usage read.
+    """
+    cached = _read_json(_state_file("plan"))
+    cached = cached if isinstance(cached, dict) else None
+
+    if cached and not force:
+        stamped = cached.get("at")
+        tier = cached.get("tier")
+        if isinstance(tier, str) and isinstance(stamped, (int, float)):
+            if time.time() - stamped < PROFILE_TTL_SECONDS:
+                return tier
+
+    try:
+        credentials = get_valid_credentials()
+        tier = plan_tier_from_profile(http_get_profile(credentials.token))
+    except UsageError:
+        tier = None
+
+    if tier:
+        _write_json_atomic(_state_file("plan"), {"tier": tier, "at": time.time()})
+        return tier
+
+    # Fall back to a previously cached answer, then to the (unreliable) blob.
+    if cached and isinstance(cached.get("tier"), str):
+        return cached["tier"]
     try:
         return get_credentials().subscription_type
     except UsageError:
         return None
-
-
-def _remember_subscription(subscription_type: str | None) -> None:
-    if subscription_type:
-        _write_json_atomic(_state_file("plan"), {"subscription_type": subscription_type})

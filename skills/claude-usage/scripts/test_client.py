@@ -58,6 +58,24 @@ class ClientTestCase(unittest.TestCase):
         version.start()
         self.addCleanup(version.stop)
 
+        # Plan detection hits /api/oauth/profile on a cold cache. Stub it so the
+        # suite never touches the network.
+        self.profile_calls = 0
+
+        def _fake_profile(_token: str) -> dict:
+            self.profile_calls += 1
+            return {
+                "account": {"has_claude_max": True, "has_claude_pro": False},
+                "organization": {
+                    "organization_type": "claude_max",
+                    "rate_limit_tier": "default_claude_max_5x",
+                },
+            }
+
+        profile = mock.patch.object(uc, "http_get_profile", side_effect=_fake_profile)
+        profile.start()
+        self.addCleanup(profile.stop)
+
         self.calls = 0
 
     def stub_http(self, payload=None, error: Exception | None = None):
@@ -152,6 +170,71 @@ class TestStaleness(ClientTestCase):
         history = uc.read_history()
         self.assertEqual(len(history), 2)
         self.assertEqual([entry["five_hour"] for entry in history], [40.0, 55.0])
+
+
+class TestPlanDetection(ClientTestCase):
+    """The credential blob lies about the plan; the profile endpoint does not."""
+
+    def test_profile_beats_the_credential_blob(self):
+        # The stored credential says "pro"; the account is really Max 5x.
+        blob = mock.patch.object(
+            uc,
+            "get_valid_credentials",
+            return_value=uc.Credentials("t", None, "pro", "keychain"),
+        )
+        with blob, self.stub_http():
+            snapshot = uc.fetch_usage()
+        self.assertEqual(snapshot.subscription_type, "default_claude_max_5x")
+
+    def test_plan_is_cached_not_refetched(self):
+        with self.stub_http():
+            uc.detect_plan_hint()
+            first = self.profile_calls
+            for _ in range(5):
+                uc.detect_plan_hint()
+        self.assertEqual(self.profile_calls, first)
+
+    def test_force_refetches_the_plan(self):
+        with self.stub_http():
+            uc.detect_plan_hint()
+            before = self.profile_calls
+            uc.detect_plan_hint(force=True)
+        self.assertEqual(self.profile_calls, before + 1)
+
+    def test_profile_failure_falls_back_to_the_blob(self):
+        creds = mock.patch.object(
+            uc,
+            "get_valid_credentials",
+            return_value=uc.Credentials("t", None, "pro", "keychain"),
+        )
+        blob = mock.patch.object(
+            uc, "get_credentials", return_value=uc.Credentials("t", None, "pro", "keychain")
+        )
+        failing = mock.patch.object(
+            uc, "http_get_profile", side_effect=uc.UsageError("profile unavailable")
+        )
+        with creds, blob, failing:
+            self.assertEqual(uc.detect_plan_hint(), "pro")
+
+    def test_tier_extraction_prefers_rate_limit_tier(self):
+        profile = {
+            "account": {"has_claude_max": True},
+            "organization": {
+                "organization_type": "claude_max",
+                "rate_limit_tier": "default_claude_max_20x",
+            },
+        }
+        self.assertEqual(uc.plan_tier_from_profile(profile), "default_claude_max_20x")
+
+    def test_tier_extraction_falls_back_through_the_shape(self):
+        self.assertEqual(
+            uc.plan_tier_from_profile({"organization": {"organization_type": "claude_max"}}),
+            "claude_max",
+        )
+        self.assertEqual(
+            uc.plan_tier_from_profile({"account": {"has_claude_max": True}}), "claude_max"
+        )
+        self.assertIsNone(uc.plan_tier_from_profile({}))
 
 
 class TestUnreliableReadings(ClientTestCase):

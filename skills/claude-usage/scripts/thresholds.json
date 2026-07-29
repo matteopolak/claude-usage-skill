@@ -24,7 +24,7 @@
 
   "plans": {
     "max_20x": {
-      "aliases": ["max20x", "max-20x", "max_20", "20x"],
+      "aliases": ["max20x", "max-20x", "max_20", "20x", "default_claude_max_20x", "claude_max_20x"],
       "label": "Max 20x",
       "ceilings": { "light": 99.5, "moderate": 98.0, "heavy": 96.0, "fanout": 92.0 },
       "agent_cost_pct": 0.8,
@@ -33,7 +33,7 @@
     },
 
     "max_5x": {
-      "aliases": ["max", "max5x", "max-5x", "max_5", "5x"],
+      "aliases": ["max", "max5x", "max-5x", "max_5", "5x", "default_claude_max_5x", "claude_max_5x", "claude_max"],
       "label": "Max 5x",
       "ceilings": { "light": 99.0, "moderate": 97.0, "heavy": 95.0, "fanout": 90.0 },
       "agent_cost_pct": 1.5,
@@ -42,7 +42,7 @@
     },
 
     "pro": {
-      "aliases": ["claude_pro", "claudeai"],
+      "aliases": ["claude_pro", "claudeai", "default_claude_ai"],
       "label": "Pro",
       "ceilings": { "light": 98.0, "moderate": 92.0, "heavy": 88.0, "fanout": 80.0 },
       "agent_cost_pct": 4.0,
