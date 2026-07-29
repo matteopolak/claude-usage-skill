@@ -1,181 +1,190 @@
 ---
 name: claude-usage
-description: Read Claude subscription usage (5-hour session and 7-day weekly quota) and decide whether to start, shrink, or postpone work. Use before spawning subagents or workflows, before long batch jobs, when the user asks how much usage or quota is left, when deciding how many agents to run in parallel, or when work should pause until limits reset. Also provides a blocking gate that waits for the session window to reset.
+description: Read Claude subscription usage — the 5-hour session and 7-day weekly quota, how much time is left in each window, and how fast usage is climbing. Use before spawning subagents or workflows, before long batch jobs, when the user asks how much usage or quota is left, when deciding how many agents to run in parallel, or when work should pause until limits reset. Also provides a blocking gate that waits for the session window to reset.
 ---
 
 # Claude usage limits
 
-Read the current session (5h) and weekly (7d) quota, and gate work on it.
+Reports how much of your quota is used, how long the window has left, and how
+fast you are burning it. **It reports; you decide.** There is no built-in
+verdict, because how much work is safe depends on what you are about to do —
+which this skill cannot know and you can.
 
-The data comes from an **undocumented** endpoint (`/api/oauth/usage`). It can change
-without notice, and it is aggressively rate limited, so this skill caches every
-response for 10 minutes and never polls faster than that.
+Scripts live in `scripts/` next to this file — in an installed plugin that is
+`${CLAUDE_PLUGIN_ROOT}/skills/claude-usage/scripts/`. Needs `bash`, `curl`, and
+`jq`.
 
-Scripts live in `scripts/` next to this file. In an installed plugin that is
-`${CLAUDE_PLUGIN_ROOT}/skills/claude-usage/scripts/`.
+## Always run these in the background
 
-## Ask the affordability question, not the percentage question
+Run every invocation with the Bash tool's `run_in_background: true`.
 
-Do not eyeball a percentage and guess. A single number cannot tell you whether
-work is safe: 92% with ten minutes left in the window is fine, 92% with four
-hours left is not, and a one-line edit is not a twelve-agent fan-out.
+For the waiting modes this is not optional. `--wait-for-reset` can sleep for
+**hours**. Never hold a turn open on it:
 
-Instead, say what you are about to do and let the tool answer:
+1. Tell the user you are waiting and roughly how long.
+2. Start the gate backgrounded.
+3. **End your turn.** You will be notified when it exits.
 
-```bash
-python3 scripts/usage_gate.py --workload fanout:8 --in-flight 2
-```
+Blocking the turn stops the user from talking to you, which is the one thing
+they are most likely to want while a limit is in the way. If you have other work
+that does not depend on the reset, do that work while the gate runs.
 
-- `--workload` — `light` (one short query/edit), `moderate` (normal iterative
-  coding), `heavy` (long batch, big refactor), `fanout:N` (N parallel agents).
-- `--in-flight N` — agents or workflows **already running**. Always pass this
-  when something is in flight; it is what keeps a burst of parallel work from
-  reading as safe.
-- Exit `0` = go ahead, exit `2` = do not, with a `verdict` explaining why.
-
-The verdicts:
-
-| Verdict | What to do |
-|---|---|
-| `ok` | Proceed as planned. |
-| `reduce` | Too big. Re-run with `max_parallel_agents` from the output. |
-| `hold` | Start no new work of this class; finish what is running, then converge. |
-| `wait` | At the hard stop. Wrap up, or block on `--wait-for-reset`. |
-
-`reduce` is the common one — **scale the fan-out down rather than abandoning the
-work.** The output always names the largest fan-out that would pass.
-
-## When to check
-
-Check before committing to something expensive:
-
-- before spawning subagents or a workflow — pass the real `fanout:N`
-- before a long batch job or a big refactor — `--workload heavy`
-- when the user asks about usage, quota, or limits
-- when a long-running task should pause rather than die at 100%
-
-Do not check before every tool call. A reading is good for ten minutes.
-
-## Reading usage directly
+## Reading usage
 
 ```bash
-python3 scripts/usage.py                  # human summary of every window
-python3 scripts/usage.py --json           # machine readable
-python3 scripts/usage.py --advise --workload heavy --json
-python3 scripts/usage.py --window five_hour --field utilization   # bare number
+scripts/usage.sh
 ```
 
-Windows: `five_hour` (the session limit), `seven_day` (weekly, all models),
-`seven_day_opus` / `seven_day_sonnet` (per-model weekly; often `null`), and
-`extra_usage` (pay-as-you-go credits, when enabled).
+```
+usage as of 00:41 (7m ago) · refreshable in 2m · plan Max 5x
+
+five_hour           56.0%  (resets in 3h41m)   +67.5%/h, empty in ~39m ← before reset
+seven_day           48.0%  (resets in 1d19h)   +6.9%/h, empty in ~7h30m ← before reset
+```
+
+Add `--json` for machine-readable output. Per window you get `utilization`,
+`remaining`, `resets_in_seconds`, `burn_rate_pct_per_hour`,
+`exhausts_in_seconds`, and `exhausts_before_reset`.
+
+Single values for shell use:
+
+```bash
+scripts/usage.sh --window five_hour --field utilization   # 56.0
+scripts/usage.sh --window five_hour --field burn_rate     # 67.5
+scripts/usage.sh --window five_hour --field exhausts_in   # 2346
+```
+
+Windows: `five_hour` (the session limit — the one that interrupts work),
+`seven_day` (weekly, all models), `seven_day_opus` / `seven_day_sonnet`
+(per-model weekly, often absent), and `extra_usage` (credits, when enabled).
+
+## Making sense of the numbers
+
+The three that matter together:
+
+- **`utilization`** — how much of the window is gone.
+- **`exhausts_in`** — how long the rest lasts at the current pace.
+- **`resets_in`** — when you get a fresh window regardless.
+
+**`exhausts_before_reset` is the key signal.** If true, at the current pace you
+will hit the limit and have to wait. If false, the pace is sustainable and the
+raw percentage matters much less.
+
+Things to reason about, not rules to follow:
+
+- **Running out early is not a failure.** The window is a fixed quota, so pacing
+  yourself does not buy extra capacity — it only changes when you spend it. If
+  you exhaust it, you wait for the reset. There is no benefit to timing
+  consumption so it lands exactly at the reset.
+- **What actually hurts is being cut off mid-task.** Before starting something
+  long or fanning out widely, ask whether the remaining headroom covers it. A
+  12-agent fan-out on 8% headroom will not finish.
+- **A near reset changes everything.** At 95% with five minutes left, just wait.
+  At 95% with four hours left, that is the whole session.
+- **Weekly matters too.** A comfortable 5-hour window is no help if `seven_day`
+  is nearly gone; that one resets in days, not hours.
+- **Burn rate is noisy over short spans.** It comes from cached samples, so a
+  rate derived from a few minutes over-extrapolates. Treat it as direction, not
+  a promise. It reads `null` when there is not enough history.
+
+Scale the work to what is left: fewer parallel agents, a smaller batch, or
+checkpoint and stop. Say what you are doing and why rather than silently
+shrinking scope.
 
 ## Waiting
 
 ```bash
 # Park until the session window rolls over.
-python3 scripts/usage_gate.py --wait-for-reset
+scripts/usage_gate.sh --wait-for-reset
 
 # Only wait if actually at 99%; otherwise return immediately.
-python3 scripts/usage_gate.py --threshold 99 --wait-for-reset
+scripts/usage_gate.sh --threshold 99 --wait-for-reset
+
+# Exit 2 if already at or above 90%.
+scripts/usage_gate.sh --threshold 90
 
 # Run until usage climbs to 90%, then stop.
-python3 scripts/usage_gate.py --threshold 90 --watch
+scripts/usage_gate.sh --threshold 90 --watch
 
 # Block until usage drops below 50%.
-python3 scripts/usage_gate.py --wait-below 50
+scripts/usage_gate.sh --wait-below 50
 ```
 
-`--wait-for-reset` sleeps to the reset timestamp and re-verifies on waking, so
-it is precise. `--watch` polls, and polling honours the 10-minute floor, so it
-can be up to 10 minutes late. Add `--timeout SECONDS` to bound any wait.
+All of these go in the background — see above. `--timeout SECONDS` bounds any
+wait.
 
-**Tell the user before you block.** A `--wait-for-reset` can sleep for hours;
-that is their call, not yours.
+`--wait-for-reset` sleeps to the reset timestamp and re-verifies on waking, so
+it is precise. `--watch` and `--wait-below` poll, and polling honours the
+10-minute cache floor, so they can be up to 10 minutes late.
 
 ## The data is deliberately stale
 
-Every response carries a `cache` block — you never have to guess how current it
-is:
+Every response carries a `cache` block, so you never have to guess how current
+it is:
 
 ```json
 "cache": {
-  "fetched_at": "2026-07-28T16:05:00Z",
-  "age_seconds": 540,
+  "fetched_at": "2026-07-29T04:41:03Z",
+  "age_seconds": 480,
   "is_stale": false,
-  "next_refresh_at": "2026-07-28T16:15:00Z",
-  "seconds_until_refresh": 60,
+  "next_refresh_at": "2026-07-29T04:51:03Z",
+  "seconds_until_refresh": 120,
   "source": "cache"
 }
 ```
 
 `source` is `network` (just fetched), `cache` (within the 10-minute window), or
 `stale-cache` (older, because a refresh failed or a rate-limit cooldown is
-active — check `warnings`).
+active — check the warnings on stderr).
 
-### When a reading cannot be trusted at all
-
-If a window appears in `unreliable_windows`, the cached reading is older than
-that window's own reset — the window has rolled over since, so the number is
-too high by an unknown amount. This happens after a long gap with a broken or
-expired token.
-
-**Do not report such a number to the user as their current usage**, and do not
-justify blocking work with it. Say the data is stale, and get a fresh reading
-(fix auth if that is what is failing).
-
-**A sub-10-minute-old reading is good enough to throttle on.** Utilization only
-moves as tokens are spent, and the advisor already extrapolates forward using
-the measured burn rate and charges `--in-flight` work against headroom.
-
-Ask for fresh data only when a reset boundary has just passed, or after a long
-stretch of heavy work:
+A sub-10-minute-old reading is fine for pacing decisions. Ask for fresh data
+only after a reset boundary or a long stretch of heavy work:
 
 ```bash
-python3 scripts/usage.py --fresh          # respects the 10-minute floor
+scripts/usage.sh --fresh          # respects the 10-minute floor
 ```
 
 **Never put `--fresh --force` in a loop.** It bypasses the floor, and this
-endpoint answers abuse with 429s that persist for hours. If you need a hard
-freshness guarantee, use `--max-age SECONDS`, which fails (exit 5) rather than
-silently returning older data.
+endpoint answers abuse with 429s that persist for hours. For a hard freshness
+guarantee use `--max-age SECONDS`, which fails (exit 5) instead of quietly
+returning older data.
+
+### When a reading cannot be trusted at all
+
+If `unreliable_windows` is present, that window's cached reading is older than
+its own reset — the window has rolled over since, so the number is too high by
+an unknown amount. **Do not report it as current usage** or justify blocking
+work with it. Say the data is stale and get a fresh reading.
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
-| 0 | OK / affordable / below threshold |
+| 0 | OK / below threshold |
 | 1 | Generic error |
-| 2 | Not affordable, or threshold reached |
+| 2 | Threshold reached |
 | 3 | Auth error — token missing or expired |
 | 4 | Rate limited and no cached data available |
 | 5 | Cached data older than the requested `--max-age` |
 
 ## When authentication fails (exit 3)
 
-The stored Claude Code credential expires. This skill never writes to it and
-never touches the refresh token, so it cannot repair it. Tell the user to run:
+The stored credential expires. This skill never writes to it and never touches
+the refresh token, so it cannot repair it. Tell the user to run:
 
 ```bash
 claude setup-token
 ```
 
-then export the printed value as `CLAUDE_CODE_OAUTH_TOKEN`. That token is
+then export the printed value as `CLAUDE_CODE_OAUTH_TOKEN` — that token is
 long-lived, unlike the cached session credential. Starting any `claude` session
-also refreshes the stored credential.
+also refreshes the stored one.
 
-If a usable cache exists, the scripts serve it as `stale-cache` with a warning
-rather than failing — so a bad token degrades gracefully instead of blocking.
+If a usable cache exists the scripts serve it as `stale-cache` with a warning
+rather than failing, so a bad token degrades gracefully.
 
-## Tuning
+## Plan detection
 
-Thresholds are per-plan and live in `scripts/thresholds.json`. To change them,
-copy the keys you care about into `~/.claude/usage-thresholds.json`; that file
-is merged over the defaults.
-
-The plan is detected from `/api/oauth/profile` (cached for a day), **not** from
-the stored credential — that credential's `subscriptionType` is written at login
-and never corrected, so an upgraded account reports the old plan forever. If the
-reported plan still looks wrong, pass `--plan max_5x` (or `pro`, `max_20x`).
-
-See `docs/decision-model.md` for how headroom, burn rate, and in-flight work
-combine.
+The plan comes from `/api/oauth/profile` (cached for a day), **not** from the
+stored credential — that credential's `subscriptionType` is written at login and
+never corrected, so an upgraded account reports its old plan forever.

@@ -1,11 +1,11 @@
 # claude-usage
 
 A Claude Code plugin that reads your subscription usage — the 5-hour session
-window and the 7-day weekly quota — and decides whether to start, shrink, or
-postpone work.
+window and the 7-day weekly quota — plus how much time each window has left and
+how fast you are burning it.
 
-There is no supported way to get this programmatically today. `claude` has no
-`usage` subcommand, and the feature requests for one
+There is no supported way to get this today. `claude` has no `usage` subcommand,
+and the feature requests for one
 ([#44328](https://github.com/anthropics/claude-code/issues/44328),
 [#32796](https://github.com/anthropics/claude-code/issues/32796)) are still
 open. This plugin reads the same undocumented endpoint Claude Code's own
@@ -18,64 +18,56 @@ claude plugin marketplace add matteopolak/claude-usage-skill
 claude plugin install claude-usage@claude-usage-skill
 ```
 
-Then authenticate — recommended for everyone, and **required** if you use the
-desktop app:
-
-```bash
-claude setup-token
-echo 'export CLAUDE_CODE_OAUTH_TOKEN=<printed token>' >> ~/.zshrc
-```
-
-Requires Python 3.11+. See [docs/installation.md](docs/installation.md).
+Needs `bash`, `curl`, and `jq` (`brew install jq` — macOS does not ship it).
+See [docs/installation.md](docs/installation.md).
 
 ## Use
 
-Ask whether a workload is affordable, rather than eyeballing a percentage:
+```bash
+usage.sh
+```
+
+```
+usage as of 00:41 (7m ago) · refreshable in 2m · plan Max 5x
+
+five_hour           56.0%  (resets in 3h41m)   +67.5%/h, empty in ~39m ← before reset
+seven_day           48.0%  (resets in 1d19h)   +6.9%/h, empty in ~7h30m ← before reset
+```
+
+Machine-readable, or a single value for scripting:
 
 ```bash
-usage_gate.py --workload fanout:8 --in-flight 2
+usage.sh --json
+usage.sh --window five_hour --field utilization   # 56.0
+usage.sh --window five_hour --field exhausts_in   # 2346
 ```
 
-```
-verdict: reduce (plan Max 5x, max parallel agents 5)
-fan-out of 8 is too large; 5 fits. 24% headroom on five_hour,
-burning 23.5%/h with 1h41m left, projects to 101% at reset;
-2 agent(s) in flight charged against headroom.
-```
-
-Exit `0` means go, `2` means don't — and the output names the fan-out that
-*would* fit, so work scales down instead of stopping.
-
-Read the numbers directly:
+Block until it is safe to continue:
 
 ```bash
-usage.py                                        # human summary
-usage.py --json                                 # machine readable
-usage.py --window five_hour --field utilization # -> 62.00
+usage_gate.sh --threshold 90                  # exit 2 if at/above 90%
+usage_gate.sh --wait-for-reset                # park until the window rolls over
+usage_gate.sh --threshold 99 --wait-for-reset # only wait if actually at 99%
+usage_gate.sh --threshold 90 --watch          # run until usage hits 90%, then stop
 ```
 
-Block until it's safe:
+## It reports; you decide
 
-```bash
-usage_gate.py --wait-for-reset                  # park until the window rolls over
-usage_gate.py --threshold 99 --wait-for-reset   # only wait if actually at 99%
-usage_gate.py --threshold 90 --watch            # run until usage hits 90%, then stop
-```
+There is no verdict, no "safe/unsafe", no per-plan policy. How much work is safe
+depends on what you are about to start — which the caller knows and a script
+cannot guess.
 
-## Why not just a percentage
+What you get instead is the three numbers that matter: **how much is left**,
+**how long the window has**, and **how fast it is going**. `exhausts_before_reset`
+combines them into the one signal usually worth acting on — whether the current
+pace will hit the limit before the window rolls over.
 
-One number can't answer the question. 92% with ten minutes left in the window is
-fine; 92% with four hours left is not. A one-line edit isn't a twelve-agent
-fan-out. And 80% on Max leaves far more absolute headroom than 80% on Pro.
-
-So the model combines **headroom**, **burn rate** (measured from the cache
-history, used both to extrapolate past a stale reading and to penalise a pace
-that already overruns the window), and **work already in flight** — then answers
-about a specific workload class on your specific plan.
-
-Thresholds live in [`thresholds.json`](skills/claude-usage/scripts/thresholds.json)
-and are overridable from `~/.claude/usage-thresholds.json`. Nothing is hardcoded
-in the Python.
+An earlier version did score workloads against per-plan ceilings and returned
+hold/reduce/wait verdicts. It was removed: the constants were guesses, and
+pacing yourself buys nothing anyway. The window is a fixed quota, so running out
+early just means waiting early — there is no prize for landing exactly at the
+reset. What actually hurts is being cut off mid-task, and that is a question
+about the work you are about to do.
 
 ## Rate limiting
 
@@ -84,29 +76,31 @@ The endpoint is undocumented and answers abuse with 429s that carry no
 
 - responses are cached for **10 minutes**, shared across every session on the
   machine, with a stampede lock
-- the mandatory `User-Agent: claude-code/<version>` header is enforced in code —
-  omitting it is the usual reason third-party tools break
+- the mandatory `User-Agent: claude-code/<version>` header is always sent —
+  omitting it is the usual reason third-party tools break against this endpoint
 - 429s trigger a persisted backoff ladder (3 → 6 → 12 → 15 min) that a fresh
   process cannot reset
 
 Every response carries a `cache` block saying how old it is and when a refresh
-is possible, so the agent never has to guess whether it is acting on stale data.
+is possible, so a caller never has to guess whether it is acting on stale data.
 
 ## Docs
 
-[docs/README.md](docs/README.md) — installation, the API, the decision model,
-and the script reference.
+[docs/README.md](docs/README.md) — installation, the API, and the script
+reference.
 
 ## Caveats
 
 This depends on undocumented endpoints that can change or disappear without
-notice. `agent_cost_pct` is a heuristic, not a measurement; tune it if the
-advice feels off.
+notice.
+
+Burn rate is measured from cached samples, so a rate derived from a few minutes
+extrapolates aggressively — treat it as direction, not a promise.
 
 Plan detection deliberately ignores the stored credential's `subscriptionType`,
 which is written at login and never corrected — an account upgraded from Pro to
 Max reports `pro` forever, as does `claude auth status`. It reads
-`/api/oauth/profile` instead. Override with `--plan` if it still looks wrong.
+`/api/oauth/profile` instead.
 
 ## License
 

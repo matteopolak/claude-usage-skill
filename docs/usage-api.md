@@ -33,7 +33,7 @@ Accept: application/json
 > [#31637](https://github.com/anthropics/claude-code/issues/31637) and
 > [#30930](https://github.com/anthropics/claude-code/issues/30930).
 >
-> `usage_client.build_headers()` raises rather than send a request without it.
+> `cu_curl()` in `_common.sh` always sets it; there is no code path that omits it.
 
 ### Response
 
@@ -61,8 +61,8 @@ Accept: application/json
 
 `utilization` is a percentage from 0 to 100, normalised against *your own plan's*
 ceiling. 80% means the same fraction on Pro and on Max — but the absolute
-headroom behind that 20% is far larger on Max, which is why the decision model
-scales its advice by plan.
+headroom behind that 20% is far larger on Max, which is worth keeping in mind
+when interpreting it.
 
 `resets_at` is an ISO 8601 UTC timestamp.
 
@@ -81,7 +81,7 @@ retrying eagerly.
 
 ## Authentication
 
-Token resolution order (`usage_client.get_credentials()`):
+Token resolution order (`cu_get_token()` in `_common.sh`):
 
 1. `CLAUDE_CODE_OAUTH_TOKEN` environment variable
 2. macOS Keychain, service `Claude Code-credentials`
@@ -106,15 +106,15 @@ The stored blob looks like:
 making a request, so an expired credential fails locally and instantly instead
 of burning a rate-limited call.
 
-### The desktop app does not use these sources
+### Expiry in practice
 
-If you run Claude Code through the **desktop app** (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`),
-your live credential is held in Electron's encrypted storage, not in the keychain
-entry above. Any keychain entry you do have may be a stale leftover from a
-previous login or a previous plan — it can even report the wrong
-`subscriptionType`.
+The stored access token is short-lived — roughly eight hours. Claude Code
+refreshes it in the background as you use it, including the desktop app, which
+writes the refreshed token back to the same keychain entry. So the keychain is a
+working source; it simply goes stale during any long gap in usage.
 
-For desktop users, the reliable route is an explicit long-lived token:
+If you want a credential that does not lapse between sessions, mint a long-lived
+one instead:
 
 ```bash
 claude setup-token
@@ -149,12 +149,12 @@ which plan an account is on:
 > token, and `claude auth status` reports the same wrong value. This is not
 > staleness that a re-login fixes.
 >
-> `detect_plan_hint()` therefore prefers `organization.rate_limit_tier`, cached
-> for 24 hours (`PROFILE_TTL_SECONDS`), and falls back to the blob only if the
+> `cu_plan_tier()` therefore prefers `organization.rate_limit_tier`, cached for
+> 24 hours (`PROFILE_TTL_SECONDS`), and falls back to the blob only if the
 > request fails. Plan detection is entirely non-fatal — it never breaks a usage
 > read.
 
-Known tier values, mapped via `aliases` in `thresholds.json`:
+Known tier values, mapped by `cu_plan_label()`:
 
 | `rate_limit_tier` | Plan |
 |---|---|
@@ -178,12 +178,12 @@ scripts fail with exit code 3 and tell the user how to fix it.
 ## How to change it
 
 - Endpoint, headers, and TTL constants are at the top of
-  `skills/claude-usage/scripts/usage_client.py`.
-- If the response gains a field, add it to `_parse_window` / `_parse_extra` and
-  to `Window` if it is a new quota window. Parsing is deliberately defensive —
-  a missing or `null` key must degrade, never raise.
+  `skills/claude-usage/scripts/_common.sh`.
+- If the response gains a field, add it to `cu_window_json()`, and to the window
+  list in `usage.sh` if it is a new quota window. Parsing is deliberately
+  defensive — a missing or `null` key must degrade, never fail.
 - If Anthropic ships an official endpoint or a `claude usage` command, swap the
-  body of `http_get_usage()`; nothing above it depends on the transport.
+  body of `cu_fetch()`; nothing above it depends on the transport.
 
 ## Configuration
 
@@ -192,13 +192,12 @@ scripts fail with exit code 3 and tell the user how to fix it.
 | `CLAUDE_CODE_OAUTH_TOKEN` | Token override; highest priority |
 | `CLAUDE_CONFIG_DIR` | Alternate config dir; also changes the keychain service name |
 | `CLAUDE_USAGE_STATE_DIR` | Where cache/backoff/history live (default `$TMPDIR/claude-usage`) |
-| `CLAUDE_USAGE_THRESHOLDS` | Path to a thresholds override file |
 
 ## Dependencies
 
-Python 3.11+ standard library only — no third-party packages. `security`
-(macOS) or `secret-tool` (Linux) are used opportunistically for credential
-lookup, and `claude` is used to detect the CLI version for the User-Agent.
+`bash`, `curl`, and `jq`. `security` (macOS) or `secret-tool` (Linux) are used
+opportunistically for credential lookup, and `claude` is used to detect the CLI
+version for the User-Agent.
 
 ## Related issues
 
