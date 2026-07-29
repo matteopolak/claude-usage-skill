@@ -23,6 +23,15 @@ OAUTH_BETA="oauth-2025-04-20"
 KEYCHAIN_SERVICE="Claude Code-credentials"
 FALLBACK_CLI_VERSION="2.1.205"
 
+# Token refresh. The stored access token lives ~8 hours, which is shorter than
+# a --wait-for-reset can run, so anything long-running must be able to renew it.
+OAUTH_TOKEN_URL="https://console.anthropic.com/v1/oauth/token"
+OAUTH_CLIENT_ID="9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+
+# Renew this far ahead of expiry so a request never starts on a token that dies
+# mid-flight.
+TOKEN_SKEW_SECONDS=120
+
 # Hard floor between network fetches. Everything else follows from this.
 CACHE_TTL_SECONDS=600
 
@@ -45,18 +54,22 @@ EXIT_AUTH=3
 EXIT_RATE_LIMITED=4
 EXIT_STALE=5
 
-AUTH_REMEDIATION="To fix this, either:
+AUTH_REMEDIATION="The stored credential is renewed automatically when it expires, so this
+usually means the refresh token itself is no longer valid.
 
-  1. Mint a long-lived token (recommended — it does not expire like the
-     cached session credential does):
+To fix it, either:
+
+  1. Sign in again, which replaces the stored credential:
+
+         claude auth login
+
+  2. Or mint a long-lived token (~1 year) and skip refreshing entirely —
+     the better option for unattended or long-running use:
 
          claude setup-token
          export CLAUDE_CODE_OAUTH_TOKEN=<the printed token>
 
-  2. Or start any \`claude\` session, which refreshes the stored credential.
-
-This tool never writes to your stored credentials and never touches your
-refresh token, so it cannot repair the credential itself."
+Set CLAUDE_USAGE_NO_REFRESH=1 to disable automatic refresh."
 
 # Populated by cu_fetch.
 CU_RAW=""
@@ -163,53 +176,229 @@ _cu_keychain_service() {
     fi
 }
 
-# Prints the raw credential blob, or nothing.
+# Where the blob came from, so a refreshed one can be written back to the same
+# place. Set by _cu_credential_blob.
+CU_CRED_SOURCE=""
+
+# Sets CU_CRED_BLOB and CU_CRED_SOURCE. Like cu_get_token, this returns through
+# globals rather than stdout: `$(...)` would run it in a subshell and lose
+# CU_CRED_SOURCE, leaving a refreshed token with nowhere to be written back to.
+CU_CRED_BLOB=""
 _cu_credential_blob() {
     local blob=""
+    CU_CRED_BLOB=""
+    CU_CRED_SOURCE=""
     if command -v security >/dev/null 2>&1; then
         blob=$(security find-generic-password -s "$(_cu_keychain_service)" -w 2>/dev/null) || blob=""
-        [ -n "$blob" ] && { printf '%s' "$blob"; return 0; }
+        [ -n "$blob" ] && { CU_CRED_SOURCE=keychain; CU_CRED_BLOB="$blob"; return 0; }
     fi
     local file="$(cu_config_dir)/.credentials.json"
     if [ -f "$file" ]; then
         blob=$(cat "$file" 2>/dev/null) || blob=""
-        [ -n "$blob" ] && { printf '%s' "$blob"; return 0; }
+        [ -n "$blob" ] && { CU_CRED_SOURCE=file; CU_CRED_BLOB="$blob"; return 0; }
     fi
     if command -v secret-tool >/dev/null 2>&1; then
         blob=$(secret-tool lookup service "$KEYCHAIN_SERVICE" 2>/dev/null) || blob=""
-        [ -n "$blob" ] && { printf '%s' "$blob"; return 0; }
+        [ -n "$blob" ] && { CU_CRED_SOURCE=secret-tool; CU_CRED_BLOB="$blob"; return 0; }
     fi
     return 1
 }
 
-# Prints a usable access token, or fails with a message on CU_AUTH_ERROR.
-CU_AUTH_ERROR=""
-cu_get_token() {
-    CU_AUTH_ERROR=""
-    if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
-        printf '%s' "$CLAUDE_CODE_OAUTH_TOKEN"
-        return 0
+# Milliseconds-since-epoch when the blob's access token expires, or empty.
+_cu_blob_expiry_ms() {
+    printf '%s' "$1" | jq -r '(.claudeAiOauth // .) | .expiresAt // empty' 2>/dev/null
+}
+
+# True when the token is gone or within TOKEN_SKEW_SECONDS of expiring.
+_cu_blob_needs_refresh() {
+    local expires_ms="$1" threshold_ms
+    [ -z "$expires_ms" ] || [ "$expires_ms" = "null" ] && return 1
+    threshold_ms=$(( ($(cu_now) + TOKEN_SKEW_SECONDS) * 1000 ))
+    [ "$expires_ms" -le "$threshold_ms" ] 2>/dev/null
+}
+
+# Persist a refreshed blob back to wherever it came from. Returns non-zero on
+# failure, which the caller must surface — a rotated refresh token that is not
+# stored means the next run cannot authenticate.
+_cu_write_credentials() {
+    local blob="$1" source="$2" account file
+    case "$source" in
+        keychain)
+            account=$(security find-generic-password -s "$(_cu_keychain_service)" 2>/dev/null \
+                | sed -n 's/^[[:space:]]*"acct"<blob>="\(.*\)"$/\1/p' | head -1)
+            [ -z "$account" ] && account="$(whoami)"
+            # NOTE: `security` has no stdin option for the secret, so it is
+            # briefly visible in the process list. There is no way around this
+            # short of a compiled helper.
+            security add-generic-password -U \
+                -s "$(_cu_keychain_service)" -a "$account" -w "$blob" 2>/dev/null
+            ;;
+        file)
+            file="$(cu_config_dir)/.credentials.json"
+            ( umask 077; printf '%s' "$blob" >"$file.tmp" ) && mv -f "$file.tmp" "$file"
+            ;;
+        secret-tool)
+            printf '%s' "$blob" | secret-tool store --label="Claude Code-credentials" \
+                service "$KEYCHAIN_SERVICE" 2>/dev/null
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# Result of a successful _cu_refresh_credentials.
+CU_REFRESHED_BLOB=""
+
+# Exchange the refresh token for a new access token and store the result.
+# Sets CU_REFRESHED_BLOB. Never prints the blob: callers must not wrap this in
+# command substitution, or CU_AUTH_ERROR would be trapped in a subshell.
+# Serialised across processes: refresh tokens rotate, so two concurrent
+# exchanges would leave one of them holding a dead token.
+_cu_refresh_credentials() {
+    local blob refresh_token refresh_expires_ms lock response access new_refresh expires_in
+    local backup now_ms
+
+    if [ -n "${CLAUDE_USAGE_NO_REFRESH:-}" ]; then
+        CU_AUTH_ERROR="Access token expired and CLAUDE_USAGE_NO_REFRESH is set."
+        return 1
     fi
 
-    local blob token expires_ms now_ms
-    blob=$(_cu_credential_blob) || {
+    lock="$(cu_state_dir)/refresh-$(_cu_sha8 "$(cu_config_dir)").lock"
+    local waited=0
+    while ! (set -o noclobber; : >"$lock") 2>/dev/null; do
+        # Another process is refreshing; wait for it rather than racing.
+        local lock_age
+        lock_age=$(( $(cu_now) - $(stat -f %m "$lock" 2>/dev/null || stat -c %Y "$lock" 2>/dev/null || echo 0) ))
+        if [ "$lock_age" -gt 60 ]; then rm -f "$lock"; continue; fi
+        sleep 1; waited=$((waited + 1))
+        [ "$waited" -gt 60 ] && { rm -f "$lock"; continue; }
+    done
+    trap 'rm -f "$lock"' RETURN
+
+    # Re-read: the process we just waited on may have already refreshed, and
+    # Claude Code itself refreshes this credential in the background.
+    _cu_credential_blob || {
         CU_AUTH_ERROR="No Claude OAuth credentials found."
         return 1
     }
-    token=$(printf '%s' "$blob" | jq -r '(.claudeAiOauth // .) | .accessToken // empty' 2>/dev/null)
-    [ -z "$token" ] && { CU_AUTH_ERROR="Stored credential contains no access token."; return 1; }
+    blob="$CU_CRED_BLOB"
+    if ! _cu_blob_needs_refresh "$(_cu_blob_expiry_ms "$blob")"; then
+        CU_REFRESHED_BLOB="$blob"
+        return 0
+    fi
 
-    # Check expiry locally so an expired token fails instantly instead of
-    # burning a rate-limited request.
-    expires_ms=$(printf '%s' "$blob" | jq -r '(.claudeAiOauth // .) | .expiresAt // empty' 2>/dev/null)
-    if [ -n "$expires_ms" ] && [ "$expires_ms" != "null" ]; then
-        now_ms=$(( $(cu_now) * 1000 ))
-        if [ "$expires_ms" -le "$now_ms" ] 2>/dev/null; then
-            CU_AUTH_ERROR="Stored Claude credential expired on $(date -u -r $((expires_ms / 1000)) +"%Y-%m-%d %H:%M UTC" 2>/dev/null || date -u -d "@$((expires_ms / 1000))" +"%Y-%m-%d %H:%M UTC")."
+    refresh_token=$(printf '%s' "$blob" | jq -r '(.claudeAiOauth // .) | .refreshToken // empty')
+    if [ -z "$refresh_token" ]; then
+        CU_AUTH_ERROR="Access token expired and the stored credential has no refresh token."
+        return 1
+    fi
+
+    refresh_expires_ms=$(printf '%s' "$blob" | jq -r '(.claudeAiOauth // .) | .refreshTokenExpiresAt // empty')
+    if [ -n "$refresh_expires_ms" ] && [ "$refresh_expires_ms" != "null" ]; then
+        if [ "$refresh_expires_ms" -le "$(( $(cu_now) * 1000 ))" ] 2>/dev/null; then
+            CU_AUTH_ERROR="Both the access token and the refresh token have expired."
             return 1
         fi
     fi
-    printf '%s' "$token"
+
+    response=$(curl -s --max-time 20 -X POST "$OAUTH_TOKEN_URL" \
+        -H "Content-Type: application/json" \
+        -H "User-Agent: claude-code/$(cu_cli_version)" \
+        -d "$(jq -nc --arg rt "$refresh_token" --arg cid "$OAUTH_CLIENT_ID" \
+              '{grant_type:"refresh_token", refresh_token:$rt, client_id:$cid}')" 2>/dev/null)
+
+    access=$(printf '%s' "$response" | jq -r '.access_token // empty' 2>/dev/null)
+    if [ -z "$access" ]; then
+        # The endpoint returns several error shapes; pick the first readable
+        # message and keep it to one line so it reads as an error, not a dump.
+        local msg
+        msg=$(printf '%s' "$response" | jq -r '
+            [.error_description?, (.error | strings), .error?.message?, .message?]
+            | map(select(type == "string" and . != "")) | first // "no access_token in response"
+        ' 2>/dev/null | tr '\n' ' ' | cut -c1-200)
+        [ -z "$msg" ] && msg="no access_token in response"
+        CU_AUTH_ERROR="Token refresh failed: $msg"
+        return 1
+    fi
+
+    new_refresh=$(printf '%s' "$response" | jq -r '.refresh_token // empty' 2>/dev/null)
+    [ -z "$new_refresh" ] && new_refresh="$refresh_token"
+    expires_in=$(printf '%s' "$response" | jq -r '.expires_in // 28800' 2>/dev/null)
+    now_ms=$(( $(cu_now) * 1000 ))
+
+    # Preserve every other field; only the token material changes.
+    local new_blob_built
+    new_blob_built=$(printf '%s' "$blob" | jq -c \
+        --arg a "$access" --arg r "$new_refresh" \
+        --argjson exp "$(( now_ms + expires_in * 1000 ))" '
+        if .claudeAiOauth then
+            .claudeAiOauth.accessToken = $a
+            | .claudeAiOauth.refreshToken = $r
+            | .claudeAiOauth.expiresAt = $exp
+        else
+            .accessToken = $a | .refreshToken = $r | .expiresAt = $exp
+        end')
+
+    # The exchange has already rotated the refresh token server-side, so save a
+    # copy before attempting the write-back. If storing fails, this file is the
+    # only way back.
+    backup="$(cu_state_dir)/refreshed-credentials-$(_cu_sha8 "$(cu_config_dir)").json"
+    ( umask 077; printf '%s' "$new_blob_built" >"$backup" )
+
+    if _cu_write_credentials "$new_blob_built" "$CU_CRED_SOURCE"; then
+        rm -f "$backup"
+    else
+        warn "refreshed the token but could not write it back to $CU_CRED_SOURCE. A copy is at $backup — if Claude Code logs out, restore from it."
+    fi
+
+    CU_REFRESHED_BLOB="$new_blob_built"
+}
+
+# Sets CU_TOKEN to a usable access token, or fails with a message on
+# CU_AUTH_ERROR. Deliberately does not print the token: `$(cu_get_token)` would
+# run it in a subshell and lose both CU_AUTH_ERROR and any refreshed state.
+CU_AUTH_ERROR=""
+CU_TOKEN=""
+cu_get_token() {
+    CU_AUTH_ERROR=""
+    # A token from `claude setup-token` is long-lived (~1 year) and carries no
+    # refresh token, so there is nothing to check or renew — use it as given.
+    if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+        CU_CRED_SOURCE=env
+        CU_TOKEN="$CLAUDE_CODE_OAUTH_TOKEN"
+        return 0
+    fi
+
+    local blob token
+    _cu_credential_blob || {
+        CU_AUTH_ERROR="No Claude OAuth credentials found."
+        return 1
+    }
+    blob="$CU_CRED_BLOB"
+
+    # Freshness check on every use. The token lives ~8 hours, far less than a
+    # --wait-for-reset can run, so this must happen per request rather than once
+    # at startup.
+    if _cu_blob_needs_refresh "$(_cu_blob_expiry_ms "$blob")"; then
+        _cu_refresh_credentials || return 1
+        blob="$CU_REFRESHED_BLOB"
+    fi
+
+    token=$(printf '%s' "$blob" | jq -r '(.claudeAiOauth // .) | .accessToken // empty' 2>/dev/null)
+    [ -z "$token" ] && { CU_AUTH_ERROR="Stored credential contains no access token."; return 1; }
+    CU_TOKEN="$token"
+}
+
+# Force a refresh regardless of the stored expiry — for when the API rejects a
+# token that still looks valid locally (revoked, or rotated by another client).
+cu_force_refresh() {
+    local blob
+    _cu_credential_blob || return 1
+    blob="$CU_CRED_BLOB"
+    printf '%s' "$blob" | jq -e '(.claudeAiOauth // .) | .expiresAt' >/dev/null 2>&1 || return 1
+    # Zero the stored expiry so the refresh path always engages.
+    blob=$(printf '%s' "$blob" | jq -c 'if .claudeAiOauth then .claudeAiOauth.expiresAt = 0 else .expiresAt = 0 end')
+    _cu_write_credentials "$blob" "$CU_CRED_SOURCE" || return 1
+    _cu_refresh_credentials
 }
 
 # ---------------------------------------------------------------------------
@@ -301,8 +490,8 @@ cu_plan_tier() {
             printf '%s' "$tier"; return
         fi
     fi
-    token=$(cu_get_token) || { [ -f "$file" ] && jq -r '.tier // empty' "$file" 2>/dev/null; return; }
-    profile=$(cu_curl "$token" "$PROFILE_URL" 2>/dev/null)
+    cu_get_token || { [ -f "$file" ] && jq -r '.tier // empty' "$file" 2>/dev/null; return; }
+    profile=$(cu_curl "$CU_TOKEN" "$PROFILE_URL" 2>/dev/null)
     tier=$(printf '%s' "$profile" | jq -r '
         .organization.rate_limit_tier // .organization.organization_type //
         (if .account.has_claude_max then "claude_max"
@@ -374,7 +563,7 @@ _cu_serve_cache() {
 # cu_fetch [fresh] [force] — populates CU_RAW / CU_FETCHED_AT / CU_SOURCE.
 cu_fetch() {
     local fresh="${1:-false}" force="${2:-false}"
-    local cache lock age now fetched_epoch cooldown token response err_type
+    local cache lock age now fetched_epoch cooldown response err_type
     cache=$(cu_state_file usage)
     now=$(cu_now)
 
@@ -419,7 +608,7 @@ cu_fetch() {
     fi
     trap 'rm -f "$lock"' RETURN
 
-    if ! token=$(cu_get_token); then
+    if ! cu_get_token; then
         if [ -n "$age" ]; then
             warn "refresh failed: $CU_AUTH_ERROR Run \`claude setup-token\` to fix. Served cached data."
             _cu_serve_cache "$cache" stale-cache
@@ -429,8 +618,17 @@ cu_fetch() {
         exit $EXIT_AUTH
     fi
 
-    response=$(cu_curl "$token" "$USAGE_URL")
+    response=$(cu_curl "$CU_TOKEN" "$USAGE_URL")
     err_type=$(printf '%s' "$response" | jq -r 'if type == "object" then (.error.type // empty) else empty end' 2>/dev/null)
+
+    # The token looked valid locally but was rejected — revoked, or rotated by
+    # another client. Renew once and retry before giving up.
+    if [ "$err_type" = "authentication_error" ] && [ "$CU_CRED_SOURCE" != "env" ]; then
+        if cu_force_refresh 2>/dev/null && cu_get_token; then
+            response=$(cu_curl "$CU_TOKEN" "$USAGE_URL")
+            err_type=$(printf '%s' "$response" | jq -r 'if type == "object" then (.error.type // empty) else empty end' 2>/dev/null)
+        fi
+    fi
 
     if [ "$err_type" = "rate_limit_error" ]; then
         _cu_record_rate_limit

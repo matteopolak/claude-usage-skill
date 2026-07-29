@@ -180,6 +180,129 @@ for banned in verdict max_parallel_agents workload reason; do
     esac
 done
 
+section "token freshness"
+now_ms=$(( $(date -u +%s) * 1000 ))
+_cu_blob_needs_refresh $(( now_ms + 3600000 )) && no "valid token not refreshed" false true || ok "valid token not refreshed"
+_cu_blob_needs_refresh $(( now_ms + 30000 ))   && ok "token inside the skew window is refreshed" || no "token inside the skew window is refreshed" true false
+_cu_blob_needs_refresh $(( now_ms - 1000 ))    && ok "expired token is refreshed" || no "expired token is refreshed" true false
+_cu_blob_needs_refresh ""                      && no "missing expiry is not refreshed" false true || ok "missing expiry is not refreshed"
+
+section "credential source tracking"
+# Must survive without a subshell, or a refreshed token has nowhere to go.
+CRED_DIR="$TEST_ROOT/cfg"; mkdir -p "$CRED_DIR"
+(
+    export CLAUDE_CONFIG_DIR="$CRED_DIR"
+    unset CLAUDE_CODE_OAUTH_TOKEN
+    printf '%s' '{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","expiresAt":99999999999999}}' \
+        >"$CRED_DIR/.credentials.json"
+    . ./_common.sh
+    _cu_credential_blob && [ "$CU_CRED_SOURCE" = file ] && [ -n "$CU_CRED_BLOB" ]
+) && ok "source and blob returned via globals" || no "source and blob returned via globals" "file" "lost"
+
+# Round-trip a rewritten credential through the file backend.
+(
+    export CLAUDE_CONFIG_DIR="$CRED_DIR"
+    . ./_common.sh
+    NEW='{"claudeAiOauth":{"accessToken":"new-a","refreshToken":"new-r","expiresAt":123}}'
+    _cu_write_credentials "$NEW" file && [ "$(cat "$CRED_DIR/.credentials.json")" = "$NEW" ]
+) && ok "write-back round-trips" || no "write-back round-trips" "identical" "differs"
+
+is "write-back is owner-only" \
+   "$(stat -f '%Lp' "$CRED_DIR/.credentials.json" 2>/dev/null || stat -c '%a' "$CRED_DIR/.credentials.json")" "600"
+
+section "refresh guards (no network)"
+(
+    export CLAUDE_CONFIG_DIR="$CRED_DIR" CLAUDE_USAGE_NO_REFRESH=1
+    unset CLAUDE_CODE_OAUTH_TOKEN
+    . ./_common.sh
+    _cu_refresh_credentials 2>/dev/null
+    case "$CU_AUTH_ERROR" in *NO_REFRESH*) exit 0 ;; *) exit 1 ;; esac
+) && ok "opt-out is honoured before any request" || no "opt-out is honoured before any request" "NO_REFRESH error" "$?"
+
+(
+    export CLAUDE_CONFIG_DIR="$CRED_DIR"
+    unset CLAUDE_CODE_OAUTH_TOKEN
+    printf '%s' '{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","expiresAt":1,"refreshTokenExpiresAt":1}}' \
+        >"$CRED_DIR/.credentials.json"
+    . ./_common.sh
+    _cu_refresh_credentials 2>/dev/null
+    case "$CU_AUTH_ERROR" in *"refresh token have expired"*) exit 0 ;; *) exit 1 ;; esac
+) && ok "dead refresh token fails before any request" || no "dead refresh token fails before any request" "expiry error" "other"
+
+(
+    export CLAUDE_CONFIG_DIR="$CRED_DIR"
+    unset CLAUDE_CODE_OAUTH_TOKEN
+    printf '%s' '{"claudeAiOauth":{"accessToken":"a","expiresAt":1}}' >"$CRED_DIR/.credentials.json"
+    . ./_common.sh
+    _cu_refresh_credentials 2>/dev/null
+    case "$CU_AUTH_ERROR" in *"no refresh token"*) exit 0 ;; *) exit 1 ;; esac
+) && ok "missing refresh token fails before any request" || no "missing refresh token fails before any request" "no refresh token" "other"
+
+(
+    export CLAUDE_CODE_OAUTH_TOKEN="setup-token-value"
+    . ./_common.sh
+    cu_get_token && [ "$CU_TOKEN" = "setup-token-value" ] && [ "$CU_CRED_SOURCE" = env ]
+) && ok "env token is used as-is, never refreshed" || no "env token is used as-is, never refreshed" "env" "other"
+
+section "successful refresh (curl stubbed)"
+# The real exchange rotates the refresh token, so it cannot be tested live
+# without risking the developer's own login. Stub the HTTP call instead and
+# assert the merge and write-back, which is where the risk actually lives.
+REFRESH_DIR="$TEST_ROOT/refresh"; mkdir -p "$REFRESH_DIR"
+printf '%s' '{"claudeAiOauth":{"accessToken":"old-A","refreshToken":"old-R","expiresAt":1,"refreshTokenExpiresAt":99999999999999,"subscriptionType":"pro","scopes":["user:inference"],"rateLimitTier":"default_claude_ai"}}' \
+    >"$REFRESH_DIR/.credentials.json"
+
+REFRESH_OUT=$(
+    export CLAUDE_CONFIG_DIR="$REFRESH_DIR"
+    unset CLAUDE_CODE_OAUTH_TOKEN CLAUDE_USAGE_NO_REFRESH
+    . ./_common.sh
+    curl() { printf '%s' '{"access_token":"new-A","refresh_token":"new-R","expires_in":28800}'; }
+    cu_cli_version() { printf '2.1.205'; }
+    _cu_refresh_credentials >/dev/null 2>&1
+    printf '%s' "$CU_REFRESHED_BLOB"
+)
+
+is "returns the new access token" \
+   "$(printf '%s' "$REFRESH_OUT" | jq -r '.claudeAiOauth.accessToken')" "new-A"
+is "stores the rotated refresh token" \
+   "$(printf '%s' "$REFRESH_OUT" | jq -r '.claudeAiOauth.refreshToken')" "new-R"
+is "persists to the credential source" \
+   "$(jq -r '.claudeAiOauth.accessToken' "$REFRESH_DIR/.credentials.json")" "new-A"
+is "preserves unrelated fields" \
+   "$(jq -r '.claudeAiOauth.scopes[0]' "$REFRESH_DIR/.credentials.json")" "user:inference"
+is "preserves subscriptionType" \
+   "$(jq -r '.claudeAiOauth.subscriptionType' "$REFRESH_DIR/.credentials.json")" "pro"
+# expires_in 28800 -> 8h in the future, stored in milliseconds. Assert a range;
+# an exact hour count flips between 7 and 8 depending on execution timing.
+NEW_EXP=$(jq -r '.claudeAiOauth.expiresAt' "$REFRESH_DIR/.credentials.json")
+EXP_DELTA=$(( NEW_EXP / 1000 - $(date -u +%s) ))
+if [ "$EXP_DELTA" -gt 28700 ] && [ "$EXP_DELTA" -le 28800 ]; then
+    ok "expiry moved 8h out"
+else
+    no "expiry moved 8h out" "28700..28800s" "${EXP_DELTA}s"
+fi
+is "backup removed after a successful write" \
+   "$(ls "$TEST_ROOT"/claude-usage/refreshed-credentials-*.json 2>/dev/null | wc -l | tr -d ' ')" "0"
+
+# A refreshed token must satisfy the freshness check it just failed.
+_cu_blob_needs_refresh "$NEW_EXP" && no "refreshed token is fresh" false true || ok "refreshed token is fresh"
+
+# Write-back failure must leave the recovery copy behind.
+BACKUP_LEFT=$(
+    export CLAUDE_CONFIG_DIR="$REFRESH_DIR"
+    unset CLAUDE_CODE_OAUTH_TOKEN CLAUDE_USAGE_NO_REFRESH
+    . ./_common.sh
+    printf '%s' '{"claudeAiOauth":{"accessToken":"o","refreshToken":"o","expiresAt":1,"refreshTokenExpiresAt":99999999999999}}' \
+        >"$REFRESH_DIR/.credentials.json"
+    curl() { printf '%s' '{"access_token":"x","refresh_token":"y","expires_in":100}'; }
+    cu_cli_version() { printf '2.1.205'; }
+    _cu_write_credentials() { return 1; }   # simulate a storage failure
+    _cu_refresh_credentials >/dev/null 2>&1
+    ls "$(cu_state_dir)"/refreshed-credentials-*.json 2>/dev/null | wc -l | tr -d ' '
+)
+is "failed write-back leaves a recovery copy" "$BACKUP_LEFT" "1"
+rm -f "$TEST_ROOT"/claude-usage/refreshed-credentials-*.json
+
 section "backoff ladder"
 reset_state
 seen=""

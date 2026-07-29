@@ -46,33 +46,41 @@ The scripts check for both at startup and name what is missing.
 
 ## Authentication
 
-The scripts read your existing Claude credential — they never write to it and
-never touch your refresh token.
-
-Credentials are resolved in this order:
+The scripts use your existing Claude credential, resolved in this order:
 
 1. `CLAUDE_CODE_OAUTH_TOKEN`
 2. macOS Keychain (`Claude Code-credentials`)
 3. `~/.claude/.credentials.json`
 4. GNOME Keyring (`secret-tool`)
 
-The stored token is short-lived — roughly eight hours — and Claude Code
-refreshes it in the background as you use it, including the desktop app. It
-lapses during long gaps in usage, which shows up as exit code 3.
+The stored access token lives roughly eight hours. **The scripts renew it
+automatically** — freshness is checked before every request, and an expired or
+nearly-expired token is exchanged for a new one and written back where it came
+from. A `--wait-for-reset` that runs for hours therefore keeps working.
 
-### A credential that does not lapse
+Refresh tokens rotate, so this is done carefully: exchanges are serialised
+across processes, the credential is re-read first in case Claude Code already
+refreshed it, and the new token is backed up to the state directory before the
+write-back so nothing is lost if storing it fails. See
+[usage-api.md](usage-api.md#automatic-refresh).
+
+Set `CLAUDE_USAGE_NO_REFRESH=1` to turn this off.
+
+### A credential that never needs refreshing
 
 ```bash
 claude setup-token
 echo 'export CLAUDE_CODE_OAUTH_TOKEN=<printed token>' >> ~/.zshrc
 ```
 
-This is worth doing if you want the scripts to keep working across days without
-having to open Claude Code first.
+This mints a different kind of token — long-lived (about a year) with no refresh
+token — and takes priority over everything else. Worth doing for unattended or
+long-running use, since it removes the refresh machinery from the picture
+entirely.
 
-If a credential is expired or missing, the scripts exit **3** and print how to
-fix it. When a usable cache exists they serve it with a warning instead of
-failing outright.
+Exit code **3** now means the refresh token itself is dead; sign in again with
+`claude auth login`. When a usable cache exists the scripts serve it with a
+warning instead of failing outright.
 
 ## Configuration
 

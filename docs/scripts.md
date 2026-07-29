@@ -21,7 +21,7 @@ Shared across both scripts (defined in `_common.sh`):
 | 0 | OK / below threshold |
 | 1 | Generic error |
 | 2 | Threshold reached |
-| 3 | Auth error — token missing or expired |
+| 3 | Auth error — refresh failed or the refresh token is dead |
 | 4 | Rate limited and no cached data available |
 | 5 | Cached data older than the requested `--max-age` |
 
@@ -142,6 +142,11 @@ figure.
   per-plan ceilings and returned hold/reduce/wait; it was removed because the
   constants were guesses and the caller always knows more about the work than
   the script does. New signals should be *reported*, not acted on.
+- Functions that need to return a value *and* set state (`cu_get_token`,
+  `_cu_credential_blob`, `_cu_refresh_credentials`) return through globals, not
+  stdout. `$(...)` runs them in a subshell, which silently discards the error
+  message and the credential source. Do not "tidy" these into command
+  substitution.
 - Keep new output paths honest about staleness — anything user-facing should be
   able to say how old its data is.
 

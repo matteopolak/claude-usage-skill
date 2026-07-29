@@ -163,22 +163,33 @@ work with it. Say the data is stale and get a fresh reading.
 | 0 | OK / below threshold |
 | 1 | Generic error |
 | 2 | Threshold reached |
-| 3 | Auth error — token missing or expired |
+| 3 | Auth error — refresh failed or the refresh token is dead |
 | 4 | Rate limited and no cached data available |
 | 5 | Cached data older than the requested `--max-age` |
 
-## When authentication fails (exit 3)
+## Tokens renew themselves
 
-The stored credential expires. This skill never writes to it and never touches
-the refresh token, so it cannot repair it. Tell the user to run:
+The stored access token lives about 8 hours — shorter than a `--wait-for-reset`
+can run. Every request checks freshness first and renews the token when it is
+expired or nearly so, writing the new one back. Long waits survive this on their
+own; you do not need to do anything.
+
+### When authentication fails anyway (exit 3)
+
+Renewal happened automatically, so exit 3 means the refresh token itself is no
+longer valid. Tell the user to either sign in again:
+
+```bash
+claude auth login
+```
+
+or mint a token that does not expire for about a year — the better option if
+they run long or unattended jobs:
 
 ```bash
 claude setup-token
+export CLAUDE_CODE_OAUTH_TOKEN=<the printed token>
 ```
-
-then export the printed value as `CLAUDE_CODE_OAUTH_TOKEN` — that token is
-long-lived, unlike the cached session credential. Starting any `claude` session
-also refreshes the stored one.
 
 If a usable cache exists the scripts serve it as `stale-cache` with a warning
 rather than failing, so a bad token degrades gracefully.

@@ -97,6 +97,12 @@ notice.
 Burn rate is measured from cached samples, so a rate derived from a few minutes
 extrapolates aggressively — treat it as direction, not a promise.
 
+Tokens are renewed automatically when they expire, which means the scripts
+write back to your stored credential. Refresh tokens rotate, so this is
+serialised across processes and backed up before the write-back; set
+`CLAUDE_USAGE_NO_REFRESH=1` to opt out, or use `claude setup-token` for a
+long-lived token that never needs it.
+
 Plan detection deliberately ignores the stored credential's `subscriptionType`,
 which is written at login and never corrected — an account upgraded from Pro to
 Max reports `pro` forever, as does `claude auth status`. It reads

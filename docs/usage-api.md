@@ -102,9 +102,9 @@ The stored blob looks like:
 } }
 ```
 
-`expiresAt` is milliseconds since the epoch. The client checks it **before**
-making a request, so an expired credential fails locally and instantly instead
-of burning a rate-limited call.
+`expiresAt` is milliseconds since the epoch, checked **before** every request so
+an expired credential is renewed (see below) rather than spent on a call that
+would be rejected.
 
 ### Expiry in practice
 
@@ -120,6 +120,53 @@ one instead:
 claude setup-token
 export CLAUDE_CODE_OAUTH_TOKEN=<printed token>
 ```
+
+### Automatic refresh
+
+Every request checks token freshness first and renews when the token is expired
+or within `TOKEN_SKEW_SECONDS` (120s) of expiring. This is per-request, not
+once at startup: `--wait-for-reset` can run for hours, far longer than an
+~8-hour token lives.
+
+```
+POST https://console.anthropic.com/v1/oauth/token
+Content-Type: application/json
+
+{"grant_type":"refresh_token","refresh_token":"…","client_id":"9d1c250a-e61b-44d9-88ed-5944d1962f5e"}
+```
+
+The response's `access_token`, `refresh_token`, and `expires_in` are merged back
+into the stored blob — every other field is preserved — and written to whichever
+source it came from.
+
+**Refresh tokens rotate**, so a successful exchange invalidates the old one. If
+the write-back then failed, you would be logged out of Claude Code. Three things
+guard against that:
+
+1. **A cross-process lock.** Two concurrent exchanges would leave one holding a
+   dead token, so refreshes are serialised; waiters re-read afterwards rather
+   than exchanging again.
+2. **Re-read before exchanging.** Claude Code refreshes this credential in the
+   background too. If it already did, that token is used and no exchange
+   happens.
+3. **A backup written before the write-back.** The rotation has already happened
+   server-side by then, so the new blob is saved to
+   `$CLAUDE_USAGE_STATE_DIR/refreshed-credentials-*.json` first. If storing it
+   fails, the script says so and names the file; it is deleted on success.
+
+A token from `claude setup-token` is different: it lives about a year, carries
+no refresh token, and is used exactly as given. That is the better option for
+unattended use — see [installation.md](installation.md).
+
+Set `CLAUDE_USAGE_NO_REFRESH=1` to disable refreshing entirely; expiry then
+fails with exit code 3 as before.
+
+If the API rejects a token that still looked valid locally (revoked, or rotated
+by another client), the fetch forces one refresh and retries before giving up.
+
+> **Caveat:** `security add-generic-password` takes the secret as an argument,
+> so the credential is briefly visible in the process list during write-back.
+> There is no stdin option; avoiding it would need a compiled helper.
 
 ## The profile endpoint (plan detection)
 
@@ -165,16 +212,6 @@ Known tier values, mapped by `cu_plan_label()`:
 `/api/oauth/account` also exists and returns organisation memberships;
 `/api/oauth/me`, `/organizations`, and `/subscription` return 404.
 
-### Why there is no automatic refresh
-
-The stored blob contains a `refreshToken`, and it would be technically possible
-to exchange it for a new access token. This tool deliberately does not, because
-refresh tokens rotate: if the exchange succeeds but the write-back fails, the
-stored refresh token is dead and you are logged out of Claude Code.
-
-Reading credentials is safe; writing them is not worth the risk. On expiry the
-scripts fail with exit code 3 and tell the user how to fix it.
-
 ## How to change it
 
 - Endpoint, headers, and TTL constants are at the top of
@@ -192,6 +229,7 @@ scripts fail with exit code 3 and tell the user how to fix it.
 | `CLAUDE_CODE_OAUTH_TOKEN` | Token override; highest priority |
 | `CLAUDE_CONFIG_DIR` | Alternate config dir; also changes the keychain service name |
 | `CLAUDE_USAGE_STATE_DIR` | Where cache/backoff/history live (default `$TMPDIR/claude-usage`) |
+| `CLAUDE_USAGE_NO_REFRESH` | Set to any value to disable automatic token refresh |
 
 ## Dependencies
 
