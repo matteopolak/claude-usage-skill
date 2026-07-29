@@ -109,6 +109,18 @@ usage_gate.py --threshold 99 --watch && echo "budget exhausted"
 usage.py --json --max-age 120 || echo "no fresh data available"
 ```
 
+## Stale readings that predate a reset
+
+`--json` may include `unreliable_windows`, and each window carries
+`reset_elapsed`. Both flag the same situation: the cached reading is older than
+that window's own `resets_at`, so the window has rolled over and the cached
+utilization is too high by an unknown amount.
+
+It cannot be corrected — a rollover tells you the old number is wrong, not what
+the new one is — so it is surfaced rather than silently adjusted. It only occurs
+on a stale cache, which in practice means the refresh has been failing (usually
+an expired token). Treat it as "refresh required", not as a usage figure.
+
 ## How to change it
 
 - Both entry points **must stay parseable on Python 3.9**. They `import

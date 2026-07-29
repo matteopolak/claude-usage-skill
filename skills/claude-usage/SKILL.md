@@ -112,6 +112,17 @@ is:
 `stale-cache` (older, because a refresh failed or a rate-limit cooldown is
 active — check `warnings`).
 
+### When a reading cannot be trusted at all
+
+If a window appears in `unreliable_windows`, the cached reading is older than
+that window's own reset — the window has rolled over since, so the number is
+too high by an unknown amount. This happens after a long gap with a broken or
+expired token.
+
+**Do not report such a number to the user as their current usage**, and do not
+justify blocking work with it. Say the data is stale, and get a fresh reading
+(fix auth if that is what is failing).
+
 **A sub-10-minute-old reading is good enough to throttle on.** Utilization only
 moves as tokens are spent, and the advisor already extrapolates forward using
 the measured burn rate and charges `--in-flight` work against headroom.
