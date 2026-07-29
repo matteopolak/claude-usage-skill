@@ -1,0 +1,10 @@
+{
+  "name": "claude-usage",
+  "description": "Read Claude subscription usage (5h session and 7d weekly quota) and gate work on it — decide whether to fan out, scale down, or wait for the window to reset.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Matthew Polak"
+  },
+  "homepage": "https://github.com/matteopolak/claude-usage-skill",
+  "keywords": ["usage", "rate-limits", "quota", "session-limits", "throttling"]
+}
